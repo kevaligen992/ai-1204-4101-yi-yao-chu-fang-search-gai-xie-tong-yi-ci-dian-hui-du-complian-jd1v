@@ -55,6 +55,7 @@ class RewriteReceipt:
     prev_chain_hash: str
     chain_hash: str
     created_at: str
+    idempotency_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +78,27 @@ class RewriteReceipt:
             "prev_chain_hash": self.prev_chain_hash,
             "chain_hash": self.chain_hash,
             "created_at": self.created_at,
+            "idempotency_key": self.idempotency_key,
+        }
+
+
+@dataclass(frozen=True)
+class RequestReceiptView:
+    """Single receipt returned for a request_id lookup, annotated with current lexicon validity."""
+
+    receipt: RewriteReceipt
+    lexicon_status: str
+    decision_valid: bool
+    replay_of_request_id: bool
+    chain_verified: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt": self.receipt.to_dict(),
+            "lexicon_status": self.lexicon_status,
+            "decision_valid": self.decision_valid,
+            "replay": self.replay_of_request_id,
+            "chain_verified": self.chain_verified,
         }
 
 

@@ -216,7 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rw.add_argument("--query", required=True, help="Raw patient search query.")
     p_rw.add_argument("--user-id", default="u-cli-001", help="User identifier for canary bucketing.")
     p_rw.add_argument("--channel", default="app_search", help="Search channel.")
+    p_rw.add_argument("--request-id", default=None, help="Client-supplied idempotency key (one receipt per id).")
     p_rw.add_argument("--at", default="2026-12-01T12:00:00Z", help="Evaluation UTC timestamp.")
+
+    p_rcpt = sub.add_parser("receipt", help="Look up the single audit receipt bound to a request id.")
+    p_rcpt.add_argument("--request-id", required=True, help="The request_id whose receipt should be returned.")
 
     p_aud = sub.add_parser("audit", help="Inspect persisted audit receipts and verify chain integrity.")
     p_aud.add_argument("--version-id", default=None, help="Filter by lexicon_version_id.")
@@ -256,9 +260,12 @@ def main(argv: list[str] | None = None) -> int:
                     raw_query=args.query,
                     user_id=args.user_id,
                     channel=args.channel,
+                    request_id=args.request_id,
                     evaluated_at=args.at,
                 )
                 output = outcome.to_dict()
+            elif args.command == "receipt":
+                output = orch.lookup_receipt(args.request_id).to_dict()
             elif args.command == "audit":
                 receipts = orch.list_receipts(
                     lexicon_version_id=args.version_id,

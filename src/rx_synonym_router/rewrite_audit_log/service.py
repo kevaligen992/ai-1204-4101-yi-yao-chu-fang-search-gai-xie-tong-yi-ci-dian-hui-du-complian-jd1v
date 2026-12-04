@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from pathlib import Path
 from typing import Any
 
-from rx_synonym_router.core import LexiconDatabase, load_rx_policy, now_utc_iso
+from rx_synonym_router.core import (
+    IdempotencyConflictError,
+    LexiconDatabase,
+    QueryValidationError,
+    load_rx_policy,
+    now_utc_iso,
+)
 from rx_synonym_router.dosage_extractor.contracts import DosagePolicy
 from rx_synonym_router.dosage_extractor.service import DosageExtractorService
 from rx_synonym_router.generic_expander.contracts import ExpanderPolicy
@@ -24,11 +31,12 @@ from .contracts import (
     AuditEventType,
     ModuleLineageStage,
     PipelineOutcome,
+    RequestReceiptView,
     RewriteReceipt,
     RollbackReconciliation,
     VersionLineageSummary,
 )
-from .lineage_ledger import LineageLedgerStore
+from .lineage_ledger import LineageLedgerStore, compute_idempotency_key
 
 
 def _action_to_event_type(action: ComplianceAction) -> AuditEventType:
@@ -98,10 +106,32 @@ class RewriteAuditOrchestrator:
         request_id: str | None = None,
         evaluated_at: str | None = None,
     ) -> PipelineOutcome:
-        """Execute full 7-module pharmaceutical search query rewrite and persist audit receipt."""
+        """Execute full 7-module pharmaceutical search query rewrite and persist audit receipt.
+
+        Idempotency contract (one receipt per request_id):
+          * The first call for a request_id runs the pipeline and appends exactly one receipt.
+          * Retries/concurrent duplicates with the same (query, channel) return the first
+            outcome straight from the persisted snapshot — no pipeline re-run, no new receipt.
+          * Reusing the request_id with a different query or channel raises
+            ``IdempotencyConflictError``; the original receipt is never overwritten.
+          * The check happens before dictionary resolution, so a request id whose dictionary
+            version was later rolled back can never produce a second conclusion.
+        """
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise QueryValidationError("Field 'query' must be a non-empty string.")
         eff_channel = channel or str(self.policy.get("default_channel", "app_search"))
-        eff_req_id = request_id or f"req-{uuid.uuid4().hex[:10]}"
+        if not eff_channel.strip():
+            raise QueryValidationError("Field 'channel' must be a non-empty string.")
+        eff_req_id = (request_id or f"req-{uuid.uuid4().hex[:10]}").strip()
+        if not eff_req_id:
+            raise QueryValidationError("Field 'request_id' must be a non-empty string.")
         eff_time = evaluated_at or now_utc_iso()
+        idem_key = compute_idempotency_key(raw_query, eff_channel)
+
+        # Idempotency gate: resolve any pre-existing receipt before touching the pipeline.
+        existing = self._ledger.find_receipt_by_request_id(eff_req_id)
+        if existing is not None:
+            return self._replay_existing_outcome(existing, idem_key)
 
         # Stage 1: Resolve active dictionary release for (channel, user_id, timestamp).
         resolution = self.lexicon.resolve_for_request(
@@ -215,9 +245,11 @@ class RewriteAuditOrchestrator:
             dosage_keys=tuple(s.canonical_key for s in dosage_res.specs),
             query_dsl=tree.dsl,
             lineage=lineage,
+            idempotency_key=idem_key,
+            outcome_snapshot="",
         )
 
-        return PipelineOutcome(
+        outcome = PipelineOutcome(
             request_id=eff_req_id,
             receipt=receipt,
             query_tree=tree.to_dict(),
@@ -226,6 +258,75 @@ class RewriteAuditOrchestrator:
             expansion=expansion_res.to_dict(),
             lexicon=resolution.to_dict(),
             highlights=highlights,
+        )
+        # Persist the full outcome alongside the receipt so exact replays need no pipeline rerun.
+        self._ledger.attach_outcome_snapshot(eff_req_id, json.dumps(outcome.to_dict(), ensure_ascii=False))
+        return outcome
+
+    def _replay_existing_outcome(
+        self,
+        existing: RewriteReceipt,
+        incoming_idem_key: str,
+    ) -> PipelineOutcome:
+        """Return the first outcome for a request id, rejecting mismatched idempotency keys."""
+        if existing.idempotency_key and existing.idempotency_key != incoming_idem_key:
+            raise IdempotencyConflictError(
+                f"request_id '{existing.request_id}' was already committed with a different "
+                "(query, channel) pair; the original receipt cannot be overwritten.",
+                details={
+                    "request_id": existing.request_id,
+                    "committed_receipt_id": existing.receipt_id,
+                    "committed_channel": existing.channel,
+                    "committed_raw_query": existing.raw_query,
+                },
+            )
+        snapshot = self._ledger.load_outcome_snapshot(existing.request_id)
+        if snapshot is not None:
+            return PipelineOutcome(
+                request_id=snapshot["request_id"],
+                receipt=existing,
+                query_tree=snapshot["query_tree"],
+                compliance=snapshot["compliance"],
+                dosage=snapshot["dosage"],
+                expansion=snapshot["expansion"],
+                lexicon=snapshot["lexicon"],
+                highlights=tuple(snapshot["highlights"]),
+            )
+        # Legacy receipts (pre-snapshot schema) still replay deterministically from the receipt.
+        return PipelineOutcome(
+            request_id=existing.request_id,
+            receipt=existing,
+            query_tree={"dsl": existing.query_dsl, "status": existing.event_type.value},
+            compliance={"action": existing.compliance_action},
+            dosage={"specs": [{"canonical_key": key} for key in existing.dosage_keys]},
+            expansion={"all_expanded_terms": list(existing.expanded_terms)},
+            lexicon={
+                "version_id": existing.lexicon_version_id,
+                "fingerprint": existing.lexicon_fingerprint,
+                "channel": existing.channel,
+            },
+            highlights=(),
+        )
+
+    def get_receipt_snapshot(self, request_id: str) -> dict[str, Any] | None:
+        """Return the persisted outcome snapshot for a request id, or None if not yet seen."""
+        return self._ledger.load_outcome_snapshot(request_id)
+
+    def lookup_receipt(self, request_id: str) -> RequestReceiptView:
+        """Return the single receipt for a request id, annotated with current dictionary validity.
+
+        The lookup never recomputes anything: it reads the one committed receipt, checks whether
+        its backing dictionary version is still ACTIVE, and verifies the SHA-256 hash chain.
+        """
+        receipt = self._ledger.get_receipt_by_request_id(request_id)
+        lexicon_status = self._ledger.get_lexicon_status(receipt.lexicon_version_id)
+        chain_ok, _ = self._ledger.verify_chain_integrity()
+        return RequestReceiptView(
+            receipt=receipt,
+            lexicon_status=lexicon_status,
+            decision_valid=(lexicon_status == "ACTIVE"),
+            replay_of_request_id=True,
+            chain_verified=chain_ok,
         )
 
     def rollback_and_reconcile(

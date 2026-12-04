@@ -7,7 +7,13 @@ import sqlite3
 import uuid
 from typing import Any
 
-from rx_synonym_router.core import LexiconDatabase, compute_payload_digest, now_utc_iso
+from rx_synonym_router.core import (
+    IdempotencyConflictError,
+    LexiconDatabase,
+    ReceiptNotFoundError,
+    compute_payload_digest,
+    now_utc_iso,
+)
 
 from .contracts import (
     AuditEventType,
@@ -17,6 +23,11 @@ from .contracts import (
 )
 
 GENESIS_CHAIN_HASH = "0" * 64
+
+
+def compute_idempotency_key(raw_query: str, channel: str) -> str:
+    """Deterministic hash binding a request_id to its exact query text and channel."""
+    return compute_payload_digest({"raw_query": raw_query, "channel": channel})
 
 
 def _compute_chain_hash(prev_hash: str, record_body: dict[str, Any]) -> str:
@@ -53,6 +64,7 @@ def _row_to_receipt(row: sqlite3.Row) -> RewriteReceipt:
         prev_chain_hash=str(row["prev_chain_hash"]),
         chain_hash=str(row["chain_hash"]),
         created_at=str(row["created_at"]),
+        idempotency_key=str(row["idempotency_key"]) if "idempotency_key" in row.keys() else "",
     )
 
 
@@ -80,8 +92,16 @@ class LineageLedgerStore:
         dosage_keys: tuple[str, ...],
         query_dsl: str,
         lineage: tuple[ModuleLineageStage, ...],
+        idempotency_key: str,
+        outcome_snapshot: str,
     ) -> RewriteReceipt:
-        """Persist a new rewrite receipt chained onto the previous receipt's SHA-256 digest."""
+        """Persist a new rewrite receipt chained onto the previous receipt's SHA-256 digest.
+
+        ``request_id`` carries a UNIQUE constraint. The existence check and the insert run in
+        the same write transaction (serialized by the database lock), so concurrent duplicates
+        either become the single first writer or read back that first writer's receipt — never
+        a second conclusion. A mismatched idempotency key raises instead of overwriting.
+        """
         receipt_id = f"rcpt-{uuid.uuid4().hex[:14]}"
         created_at = now_utc_iso()
         expanded_json = json.dumps(list(expanded_terms), ensure_ascii=False)
@@ -89,6 +109,26 @@ class LineageLedgerStore:
         lineage_json = json.dumps([stage.to_dict() for stage in lineage], ensure_ascii=False)
 
         with self.db.transaction() as conn:
+            # In-lock first-writer-wins check: serializes retries and concurrent duplicates.
+            existing_row = conn.execute(
+                "SELECT * FROM rewrite_audit_receipts WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if existing_row is not None:
+                existing_key = str(existing_row["idempotency_key"])
+                if existing_key and existing_key != idempotency_key:
+                    raise IdempotencyConflictError(
+                        f"request_id '{request_id}' was already committed with a different "
+                        "(query, channel) pair; the original receipt cannot be overwritten.",
+                        details={
+                            "request_id": request_id,
+                            "committed_receipt_id": str(existing_row["receipt_id"]),
+                            "committed_channel": str(existing_row["channel"]),
+                            "committed_raw_query": str(existing_row["raw_query"]),
+                        },
+                    )
+                return _row_to_receipt(existing_row)
+
             prev_row = conn.execute(
                 "SELECT chain_hash FROM rewrite_audit_receipts ORDER BY rowid DESC LIMIT 1"
             ).fetchone()
@@ -110,43 +150,109 @@ class LineageLedgerStore:
             }
             chain_hash = _compute_chain_hash(prev_hash, body)
 
-            conn.execute(
-                """
-                INSERT INTO rewrite_audit_receipts (
-                    receipt_id, request_id, user_id, channel, event_type,
-                    raw_query, normalized_query, lexicon_version_id, lexicon_fingerprint,
-                    compliance_action, block_notice_code, confidence_score,
-                    expanded_terms_json, dosage_json, query_dsl, lineage_json,
-                    prev_chain_hash, chain_hash, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    receipt_id,
-                    request_id,
-                    user_id,
-                    channel,
-                    event_type.value,
-                    raw_query,
-                    normalized_query,
-                    lexicon_version_id,
-                    lexicon_fingerprint,
-                    compliance_action,
-                    block_notice_code,
-                    round(confidence_score, 6),
-                    expanded_json,
-                    dosage_json,
-                    query_dsl,
-                    lineage_json,
-                    prev_hash,
-                    chain_hash,
-                    created_at,
-                ),
-            )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO rewrite_audit_receipts (
+                        receipt_id, request_id, user_id, channel, event_type,
+                        raw_query, normalized_query, lexicon_version_id, lexicon_fingerprint,
+                        compliance_action, block_notice_code, confidence_score,
+                        expanded_terms_json, dosage_json, query_dsl, lineage_json,
+                        idempotency_key, outcome_json,
+                        prev_chain_hash, chain_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        receipt_id,
+                        request_id,
+                        user_id,
+                        channel,
+                        event_type.value,
+                        raw_query,
+                        normalized_query,
+                        lexicon_version_id,
+                        lexicon_fingerprint,
+                        compliance_action,
+                        block_notice_code,
+                        round(confidence_score, 6),
+                        expanded_json,
+                        dosage_json,
+                        query_dsl,
+                        lineage_json,
+                        idempotency_key,
+                        outcome_snapshot,
+                        prev_hash,
+                        chain_hash,
+                        created_at,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                # Cross-process race on UNIQUE(request_id): the loser must not append a second
+                # conclusion. Roll back and surface an idempotency conflict instead.
+                raise IdempotencyConflictError(
+                    f"request_id '{request_id}' already has a committed receipt; concurrent "
+                    "duplicate inserts are rejected.",
+                    details={"request_id": request_id},
+                ) from exc
             row = conn.execute(
                 "SELECT * FROM rewrite_audit_receipts WHERE receipt_id = ?",
                 (receipt_id,),
             ).fetchone()
             return _row_to_receipt(row)
+
+    def get_receipt_by_request_id(self, request_id: str) -> RewriteReceipt:
+        """Return the unique receipt bound to a request id; raise if none exists."""
+        with self.db.read_only() as conn:
+            row = conn.execute(
+                "SELECT * FROM rewrite_audit_receipts WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            raise ReceiptNotFoundError(
+                f"No audit receipt exists for request_id='{request_id}'.",
+                details={"request_id": request_id},
+            )
+        return _row_to_receipt(row)
+
+    def find_receipt_by_request_id(self, request_id: str) -> RewriteReceipt | None:
+        """Return the receipt bound to a request id without raising, or None when absent."""
+        with self.db.read_only() as conn:
+            row = conn.execute(
+                "SELECT * FROM rewrite_audit_receipts WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+        return _row_to_receipt(row) if row is not None else None
+
+    def get_lexicon_status(self, lexicon_version_id: str) -> str:
+        """Return the current lifecycle status of the dictionary version backing a receipt."""
+        with self.db.read_only() as conn:
+            row = conn.execute(
+                "SELECT status FROM lexicon_versions WHERE version_id = ?",
+                (lexicon_version_id,),
+            ).fetchone()
+        return str(row["status"]) if row is not None else "MISSING"
+
+    def attach_outcome_snapshot(self, request_id: str, outcome_json: str) -> None:
+        """Store the serialised PipelineOutcome next to the receipt for pipeline-free replays."""
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE rewrite_audit_receipts SET outcome_json = ? WHERE request_id = ?",
+                (outcome_json, request_id),
+            )
+
+    def load_outcome_snapshot(self, request_id: str) -> dict[str, Any] | None:
+        """Load the persisted PipelineOutcome snapshot for a request id when available."""
+        with self.db.read_only() as conn:
+            row = conn.execute(
+                "SELECT outcome_json FROM rewrite_audit_receipts WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw = str(row["outcome_json"])
+        if not raw:
+            return None
+        return json.loads(raw)
 
     def list_receipts(
         self,

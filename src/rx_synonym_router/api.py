@@ -13,10 +13,12 @@ from typing import Any
 
 from rx_synonym_router import __version__
 from rx_synonym_router.core import (
+    IdempotencyConflictError,
     LexiconDatabase,
     LexiconOverlapError,
     LexiconVersionNotFoundError,
     QueryValidationError,
+    ReceiptNotFoundError,
     RouterError,
     load_rx_policy,
 )
@@ -25,7 +27,8 @@ from rx_synonym_router.rewrite_audit_log.service import RewriteAuditOrchestrator
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness, WAL mode, and active dictionary count"},
     {"method": "GET", "path": "/routes", "summary": "List available JSON API endpoints"},
-    {"method": "POST", "path": "/api/rewrite", "summary": "Execute query rewrite, compliance gate, and audit"},
+    {"method": "POST", "path": "/api/rewrite", "summary": "Execute query rewrite, compliance gate, and audit (idempotent per request_id)"},
+    {"method": "GET", "path": "/api/receipt", "summary": "Look up the single audit receipt for a request_id with lexicon validity"},
     {"method": "POST", "path": "/api/lexicon/publish", "summary": "Publish a versioned synonym & compliance dictionary"},
     {"method": "POST", "path": "/api/lexicon/rollback", "summary": "Roll back a channel to a prior dictionary version"},
     {"method": "GET", "path": "/api/audit", "summary": "Query persisted rewrite audit receipts and hash chain status"},
@@ -95,14 +98,40 @@ def dispatch(
         if verb == "POST" and clean_path == "/api/rewrite":
             if "query" not in payload:
                 return _error_response(HTTPStatus.BAD_REQUEST, "MISSING_FIELD", "Field 'query' is required.")
+            request_id = payload.get("request_id")
+            if request_id is not None and not str(request_id).strip():
+                return _error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "MISSING_FIELD",
+                    "Field 'request_id' must be a non-empty string when provided.",
+                )
+            prior = (
+                ctx.orchestrator.get_receipt_snapshot(str(request_id))
+                if request_id is not None
+                else None
+            )
             outcome = ctx.orchestrator.execute_rewrite(
                 raw_query=str(payload["query"]),
                 user_id=str(payload.get("user_id", "u-api-guest")),
                 channel=str(payload.get("channel", ctx.policy.get("default_channel", "app_search"))),
-                request_id=payload.get("request_id"),
+                request_id=request_id,
                 evaluated_at=payload.get("evaluated_at") or payload.get("timestamp") or "2026-12-01T12:00:00Z",
             )
-            return HTTPStatus.OK, outcome.to_dict()
+            body = outcome.to_dict()
+            # Mark retries explicitly: same request_id, identical replayed first outcome, no new receipt.
+            body["idempotent_replay"] = prior is not None
+            return HTTPStatus.OK, body
+
+        if verb == "GET" and clean_path == "/api/receipt":
+            request_id = params.get("request_id", [None])[0]
+            if not request_id:
+                return _error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "MISSING_FIELD",
+                    "Query parameter 'request_id' is required.",
+                )
+            view = ctx.orchestrator.lookup_receipt(request_id)
+            return HTTPStatus.OK, view.to_dict()
 
         if verb == "POST" and clean_path == "/api/lexicon/publish":
             required_keys = ("version_id", "effective_from", "effective_to")
@@ -164,6 +193,10 @@ def dispatch(
             }
 
         return _error_response(HTTPStatus.NOT_FOUND, "ROUTE_NOT_FOUND", f"No route matches {verb} {clean_path}.")
+    except IdempotencyConflictError as exc:
+        return _error_response(HTTPStatus.CONFLICT, exc.code, str(exc), exc.details)
+    except ReceiptNotFoundError as exc:
+        return _error_response(HTTPStatus.NOT_FOUND, exc.code, str(exc), exc.details)
     except LexiconOverlapError as exc:
         return _error_response(HTTPStatus.CONFLICT, exc.code, str(exc), exc.details)
     except LexiconVersionNotFoundError as exc:

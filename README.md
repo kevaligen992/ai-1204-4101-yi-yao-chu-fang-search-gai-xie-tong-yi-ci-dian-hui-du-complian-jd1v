@@ -12,7 +12,7 @@
 - **顺序无关通用名归并与指纹缓存（`generic_expander`）**：通过无向并查集将商品名/通用名/英文名归并为确定性等价类；展开缓存按词典指纹隔离，发布或回滚后自动失效旧缓存。
 - **优先级合规拦截与 OOD 拒识（`rx_compliance_gate`）**：按监管动作优先级仲裁麻醉药、精神药、处方药与 OTC 规则，签发合规禁售阻断单；对分布外未知编码执行温度缩放置信度校准并降级复核。
 - **束搜索改写保护与查询树编译（`query_tree_builder`）**：内置重复 n-gram 抑制与展开词数上限，编译输出带版本号与权重提升的 `MUST / SHOULD / FILTER / MUST_NOT` 查询 AST 与 DSL。
-- **可审计回执账本与回滚对账（`rewrite_audit_log`）**：SQLite WAL 持久化每次改写与阻断回执，记录 6 个上游模块血缘、SHA-256 链式防篡改摘要及回滚前后的决策差异报告。
+- **可审计回执账本与回滚对账（`rewrite_audit_log`）**：SQLite WAL 持久化每次改写与阻断回执，记录 6 个上游模块血缘、SHA-256 链式防篡改摘要及回滚前后的决策差异报告。`request_id` 唯一约束保证一请求号一回执：同号重试/并发回放首次结果不新增回执，异参同号（query/channel 不同）返回 409 且不覆盖首张；回滚后旧回执标注 `decision_valid=false` 但永不重算，新请求只命中 ACTIVE 版本。
 
 ## 目录结构
 
@@ -72,7 +72,8 @@ PYTHONPATH=src python3 -m rx_synonym_router.api --host 127.0.0.1 --port 18201
 
 - `GET http://127.0.0.1:18201/healthz`
 - `GET http://127.0.0.1:18201/routes`
-- `POST http://127.0.0.1:18201/api/rewrite`
+- `POST http://127.0.0.1:18201/api/rewrite`（按 `request_id` 幂等）
+- `GET  http://127.0.0.1:18201/api/receipt?request_id=<rid>`（按请求号回查唯一回执）
 - `POST http://127.0.0.1:18201/api/lexicon/publish`
 - `POST http://127.0.0.1:18201/api/lexicon/rollback`
 - `GET http://127.0.0.1:18201/api/audit`

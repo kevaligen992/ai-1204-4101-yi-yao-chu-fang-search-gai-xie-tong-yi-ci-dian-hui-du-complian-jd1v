@@ -50,6 +50,18 @@ class QueryValidationError(RouterError):
     code = "QUERY_VALIDATION_ERROR"
 
 
+class IdempotencyConflictError(RouterError):
+    """Raised when a request_id is reused with a different idempotency key (query/channel)."""
+
+    code = "IDEMPOTENCY_REQUEST_CONFLICT"
+
+
+class ReceiptNotFoundError(RouterError):
+    """Raised when no audit receipt exists for the supplied request_id."""
+
+    code = "RECEIPT_NOT_FOUND"
+
+
 def now_utc_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 Z format."""
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -189,10 +201,15 @@ CREATE TABLE IF NOT EXISTS rewrite_audit_receipts (
     dosage_json TEXT NOT NULL,
     query_dsl TEXT NOT NULL,
     lineage_json TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    outcome_json TEXT NOT NULL DEFAULT '',
     prev_chain_hash TEXT NOT NULL,
     chain_hash TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_request_id
+    ON rewrite_audit_receipts(request_id);
 
 CREATE INDEX IF NOT EXISTS idx_audit_version
     ON rewrite_audit_receipts(lexicon_version_id, created_at DESC);
@@ -200,6 +217,13 @@ CREATE INDEX IF NOT EXISTS idx_audit_version
 CREATE INDEX IF NOT EXISTS idx_audit_action
     ON rewrite_audit_receipts(compliance_action, created_at DESC);
 """
+
+# Columns introduced after the initial snapshot; applied lazily so pre-existing WAL DBs
+# (created before request-id idempotency existed) upgrade in place without data loss.
+_AUDIT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
+    ("outcome_json", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 class LexiconDatabase:
@@ -225,9 +249,20 @@ class LexiconDatabase:
             conn = self._connect()
             try:
                 conn.executescript(SCHEMA_SQL)
+                self._migrate_audit_receipts(conn)
                 conn.commit()
             finally:
                 conn.close()
+
+    def _migrate_audit_receipts(self, conn: sqlite3.Connection) -> None:
+        """Apply additive migrations to audit receipts created by older snapshots."""
+        existing_cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(rewrite_audit_receipts)")}
+        for column_name, column_ddl in _AUDIT_MIGRATION_COLUMNS:
+            if column_name not in existing_cols:
+                conn.execute(f"ALTER TABLE rewrite_audit_receipts ADD COLUMN {column_name} {column_ddl}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_request_id ON rewrite_audit_receipts(request_id)"
+        )
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

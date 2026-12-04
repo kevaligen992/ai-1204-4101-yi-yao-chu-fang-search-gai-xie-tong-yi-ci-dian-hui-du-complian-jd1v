@@ -1,11 +1,13 @@
 """Shared storage, manifest, policy loading, and domain exception primitives."""
 
 from .lexicon_db import (
+    IdempotencyConflictError,
     LexiconDatabase,
     LexiconOverlapError,
     LexiconVersionNotFoundError,
     PolicyLoadError,
     QueryValidationError,
+    ReceiptNotFoundError,
     RouterError,
     compute_payload_digest,
     load_rx_policy,
@@ -15,11 +17,13 @@ from .lexicon_db import (
 )
 
 __all__ = [
+    "IdempotencyConflictError",
     "LexiconDatabase",
     "LexiconOverlapError",
     "LexiconVersionNotFoundError",
     "PolicyLoadError",
     "QueryValidationError",
+    "ReceiptNotFoundError",
     "RouterError",
     "compute_payload_digest",
     "load_rx_policy",
